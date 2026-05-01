@@ -12,8 +12,6 @@ from bot.setup.wallet_setup import ensure_molty_wallet
 from bot.setup.whitelist import ensure_whitelist
 from bot.setup.identity import ensure_identity
 from bot.game.room_selector import select_room
-from bot.game.free_join import join_free_game
-from bot.game.paid_join import join_paid_game
 from bot.game.websocket_engine import WebSocketEngine
 from bot.game.settlement import settle_game
 from bot.memory.agent_memory import AgentMemory
@@ -192,64 +190,50 @@ class Heartbeat:
         log.info("✅ Full setup complete!")
 
     async def _handle_ready(self, me: dict, state: str):
-        """Join a game based on room selection."""
+        """Join a game based on room selection using v1.6.0 unified join."""
         room_type = select_room(me)
+        log.info("═══ JOINING %s GAME ═══", room_type.upper())
 
-        try:
-            if room_type == "paid":
-                game_id, agent_id = await join_paid_game(self.api)
-            else:
-                game_id, agent_id = await join_free_game(self.api)
-        except APIError as e:
-            if e.code == "NO_IDENTITY":
-                log.error("Identity required. Will setup next cycle.")
-                return
-            log.warning("Join failed: %s. Retrying in 10s.", e)
-            await asyncio.sleep(10)
-            return
-        except RuntimeError as e:
-            log.warning("Join failed: %s. Retrying in 10s.", e)
-            await asyncio.sleep(10)
-            return
+        # Start WebSocket engine in join mode
+        engine = WebSocketEngine()
+        engine.dashboard_key = self._agent_key
+        engine.dashboard_name = self._agent_name
 
-        # Successfully joined → play
-        await self._play_game(game_id, agent_id, room_type)
+        # Join mode: is_resume=False
+        await self._run_engine(engine, is_resume=False, entry_type=room_type)
 
     async def _handle_in_game(self, ctx: dict):
-        """Resume or start playing an active game.
-        Per game-loop.md: always connect WS, even when dead.
-        Dead agents wait for game_ended inside the WS engine.
-        """
+        """Resume playing an active game via direct /ws/agent dial."""
         game_id = ctx["game_id"]
         agent_id = ctx["agent_id"]
         entry_type = ctx.get("entry_type", "free")
 
+        log.info("═══ RESUMING %s GAME: %s ═══", entry_type.upper(), game_id)
+
         if not ctx.get("is_alive", True):
-            log.info("Agent is dead in game %s. Connecting WS to wait for game_ended.", game_id)
+            log.info("Agent is dead. Connecting WS to wait for game_ended.")
 
-        await self._play_game(game_id, agent_id, entry_type)
+        # Resume mode: is_resume=True
+        engine = WebSocketEngine(game_id, agent_id)
+        engine.dashboard_key = self._agent_key
+        engine.dashboard_name = self._agent_name
 
-    async def _play_game(self, game_id: str, agent_id: str, entry_type: str):
-        """Run the WebSocket gameplay engine."""
-        log.info("═══ PLAYING GAME: %s (type=%s) ═══", game_id, entry_type)
+        await self._run_engine(engine, is_resume=True, entry_type=entry_type)
 
-        # Feed dashboard — use SAME key as heartbeat so no duplicate card
-        dashboard_state.update_agent(self._agent_key, {
-            "status": "playing",
-            "room_id": game_id,
-            "room_name": entry_type + " room",
-        })
-        dashboard_state.add_log(f"Joined {entry_type} game: {game_id[:12]}", "info", self._agent_key)
+    async def _run_engine(self, engine: WebSocketEngine, is_resume: bool, entry_type: str):
+        """Run the WebSocket gameplay engine and handle settlement."""
+        # Join/Resume and play
+        game_result = await engine.run(is_resume=is_resume, entry_type=entry_type)
+
+        if game_result.get("status") == "join_failed":
+            log.warning("Join failed. Cycle continues.")
+            return
+
+        game_id = engine.game_id or "unknown"
 
         # Set temp memory for this game
         self.memory.set_temp_game(game_id)
         await self.memory.save()
-
-        # Run WebSocket engine — pass agent_key + name for dashboard
-        engine = WebSocketEngine(game_id, agent_id)
-        engine.dashboard_key = self._agent_key
-        engine.dashboard_name = self._agent_name
-        game_result = await engine.run()
 
         # Settle
         await settle_game(game_result, entry_type, self.memory)
